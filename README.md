@@ -521,6 +521,6 @@ The HAR is named after the spec and written to `hars_folder`, so `fileName` and 
 
 ## License
 
-Copyright © 2024 [Bright Security](https://brightsec.com/).
+Copyright © 2026 [Bright Security](https://brightsec.com/).
 
 This project is licensed under the MIT License - see the [LICENSE file](LICENSE) for details.
