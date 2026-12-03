@@ -64,6 +64,14 @@ jobs:
         if: ${{ matrix.cypress != 'default' }}
         run: npm i --no-save cypress@${{ matrix.cypress }}
 
+      # Cypress 14 fails to start the multi-targets spec on Chrome 158 ("* is not a valid URL")
+      - name: Install Chrome 157
+        id: chrome
+        if: ${{ matrix.cypress == '14' }}
+        uses: browser-actions/setup-chrome@v2
+        with:
+          chrome-version: 157
+
       - name: Execute e2e npm script
         uses: cypress-io/github-action@v7
         timeout-minutes: 10
@@ -72,7 +80,7 @@ jobs:
           wait-on: 'http://localhost:8080/'
           wait-on-timeout: 120
           start: npm start
-          browser: chrome
+          browser: ${{ steps.chrome.outputs.chrome-path || 'chrome' }}
           config-file: ${{ matrix.suite != 'default' && format('cypress.{0}.config.ts', matrix.suite) || 'cypress.config.ts' }}
           record: ${{ matrix.cypress == 'default' && matrix.suite == 'default' && github.repository == 'BrightSec/cypress-har-generator' }}
         env:
