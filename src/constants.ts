@@ -3,14 +3,14 @@ export const ADDRESS_OPTION_NAME = '--remote-debugging-address';
 export const SUPPORTED_BROWSERS: readonly string[] = ['chromium'];
 export const MAX_NETWORK_IDLE_THRESHOLD = 100;
 export const MAX_NETWORK_IDLE_DURATION = 5000;
-// `hars_folders` is the original, misspelled name, still read for backward compatibility. The upper-case names are
-// what `CYPRESS_HARS_FOLDER` and `CYPRESS_HARS_FOLDERS` produce, as Cypress keeps the case of such variables.
-export const DEPRECATED_HARS_FOLDER_KEYS: string[] = [
-  'hars_folders',
-  'HARS_FOLDERS'
+// Cypress serves its runner and its own requests from the app's origin, under `/__/`, `/__cypress/`,
+// `/__cypress-studio/` and `/__cypress-cy-prompt/`
+export const DEFAULT_EXCLUDE_PATHS: readonly string[] = [
+  '^\\/__(cypress[\\w-]*)?\\/'
 ];
-export const HARS_FOLDER_KEYS: string[] = [
-  'hars_folder',
-  'HARS_FOLDER',
-  ...DEPRECATED_HARS_FOLDER_KEYS
-];
+// written by the `stable` option in place of a start time
+export const STABLE_STARTED_DATE_TIME = new Date(0).toISOString();
+// the function the plugin adds to the pages it records, which the commands call as each test starts
+export const TEST_STARTED_BINDING = '__cypressHarTestStarted';
+export const HARS_FOLDER_KEY = 'hars_folder';
+export const HARS_UPDATE_KEY = 'hars_update';

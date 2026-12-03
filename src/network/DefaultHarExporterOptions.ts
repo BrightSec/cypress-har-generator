@@ -7,4 +7,6 @@ export interface DefaultHarExporterOptions {
   filter?: Filter;
   transform?: Transformer;
   transformPath?: string;
+  dedupe?: boolean;
+  stable?: boolean;
 }

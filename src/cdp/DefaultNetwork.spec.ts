@@ -306,7 +306,10 @@ describe('DefaultNetwork', () => {
         );
         await sut.attachToTargets(listener);
         // act
-        await act?.({ sessionId, targetInfo, waitingForDebugger: false });
+        await act?.(
+          { sessionId, targetInfo, waitingForDebugger: false },
+          'parent'
+        );
         // assert
         verify(
           clientMock.send(
@@ -344,12 +347,132 @@ describe('DefaultNetwork', () => {
       );
       await sut.attachToTargets(listener);
       // act
-      await act?.({ sessionId, targetInfo, waitingForDebugger: false });
+      await act?.(
+        { sessionId, targetInfo, waitingForDebugger: false },
+        'parent'
+      );
       // assert
       verify(
         clientMock.send('Network.enable', deepEqual({}), sessionId)
       ).once();
       verify(loggerMock.warn(anything())).never();
+    });
+
+    it.each([
+      { type: 'page', expected: 1 },
+      { type: 'service_worker', expected: 0 },
+      { type: 'worker', expected: 0 },
+      { type: 'iframe', expected: 0 }
+    ])(
+      'should add the test function $expected time(s) to the $type target',
+      async ({ type, expected }) => {
+        // arrange
+        const sessionId = '1';
+        let act: ((...args: unknown[]) => Promise<void>) | undefined;
+        when(clientMock.on('Target.attachedToTarget', anyFunction())).thenCall(
+          (_, callback) => (act = callback)
+        );
+        await sut.attachToTargets(listener);
+        // act
+        await act?.(
+          {
+            sessionId,
+            targetInfo: {
+              targetId: '1',
+              type,
+              url: '',
+              title: '',
+              attached: true,
+              canAccessOpener: false
+            },
+            waitingForDebugger: false
+          },
+          'parent'
+        );
+        // assert
+        verify(
+          clientMock.send(
+            'Runtime.addBinding',
+            deepEqual({ name: '__cypressHarTestStarted' }),
+            sessionId
+          )
+        ).times(expected);
+      }
+    );
+
+    it('should go on attaching to a page that fails to add the test function', async () => {
+      // arrange
+      const sessionId = '1';
+      let act: ((...args: unknown[]) => Promise<void>) | undefined;
+      when(clientMock.on('Target.attachedToTarget', anyFunction())).thenCall(
+        (_, callback) => (act = callback)
+      );
+      when(
+        clientMock.send('Runtime.addBinding', anything(), sessionId)
+      ).thenReject(new Error('Target closed'));
+      await sut.attachToTargets(listener);
+      // act
+      await act?.(
+        {
+          sessionId,
+          targetInfo: {
+            targetId: '1',
+            type: 'page',
+            url: '',
+            title: '',
+            attached: true,
+            canAccessOpener: false
+          },
+          waitingForDebugger: false
+        },
+        'parent'
+      );
+      // assert
+      verify(
+        clientMock.send('Network.enable', deepEqual({}), sessionId)
+      ).once();
+      verify(loggerMock.warn(anything())).never();
+    });
+
+    it.each([
+      { name: '__cypressHarTestStarted', expected: [['{}']] },
+      { name: 'other', expected: [] }
+    ])(
+      'should pass on the payloads of the $name function',
+      async ({ name, expected }) => {
+        // arrange
+        const started = jest.fn();
+        let call: ((...args: unknown[]) => void) | undefined;
+        when(clientMock.on('Runtime.bindingCalled', anyFunction())).thenCall(
+          (_, callback) => (call = callback)
+        );
+        sut.onTestStarted(started);
+        await sut.attachToTargets(listener);
+        // act
+        call?.({ name, payload: '{}', executionContextId: 1 });
+        // assert
+        expect(started.mock.calls).toEqual(expected);
+      }
+    );
+
+    it('should stop passing on the payloads once the listener is removed', async () => {
+      // arrange
+      const started = jest.fn();
+      let call: ((...args: unknown[]) => void) | undefined;
+      when(clientMock.on('Runtime.bindingCalled', anyFunction())).thenCall(
+        (_, callback) => (call = callback)
+      );
+      sut.onTestStarted(started);
+      await sut.attachToTargets(listener);
+      // act
+      sut.offTestStarted();
+      call?.({
+        name: '__cypressHarTestStarted',
+        payload: '{}',
+        executionContextId: 1
+      });
+      // assert
+      expect(started).not.toHaveBeenCalled();
     });
 
     it('should release a service worker attached to the browser instead of tracking it twice', async () => {
@@ -443,6 +566,7 @@ describe('DefaultNetwork', () => {
 
     it('should not throw an error when an unexpected error is happened', async () => {
       // arrange
+      const error = new Error('Something went wrong');
       const sessionId = '1';
       const targetInfo: Protocol.Target.TargetInfo = {
         targetId: '1',
@@ -462,12 +586,14 @@ describe('DefaultNetwork', () => {
           anything(),
           sessionId
         )
-      ).thenReject(new Error('Something went wrong'));
+      ).thenReject(error);
       await sut.attachToTargets(listener);
       // act
       await act?.({ sessionId, targetInfo, waitingForDebugger: true });
       // assert
-      verify(loggerMock.warn(match('Unable to attach to the target'))).once();
+      verify(
+        loggerMock.warn(match('Unable to attach to the target'), error)
+      ).once();
     });
 
     it.each([
@@ -479,6 +605,7 @@ describe('DefaultNetwork', () => {
       'should silently handle an error when the $input has been closed',
       async ({ input }) => {
         // arrange
+        const error = new Error(input);
         const sessionId = '1';
         const targetInfo: Protocol.Target.TargetInfo = {
           targetId: '1',
@@ -494,12 +621,12 @@ describe('DefaultNetwork', () => {
         );
         when(
           clientMock.send('Network.enable', deepEqual({}), sessionId)
-        ).thenReject(new Error(input));
+        ).thenReject(error);
         await sut.attachToTargets(listener);
         // act
         await act?.({ sessionId, targetInfo, waitingForDebugger: true });
         // assert
-        verify(loggerMock.debug(TARGET_OR_BROWSER_CLOSED)).once();
+        verify(loggerMock.debug(TARGET_OR_BROWSER_CLOSED, error)).once();
       }
     );
 
@@ -737,6 +864,100 @@ describe('DefaultNetwork', () => {
       const result = await sut.getResponseBody(requestId);
       // assert
       expect(result).toMatchObject(expected);
+    });
+  });
+
+  describe('getFrameAncestors', () => {
+    const frameTree = {
+      frame: {
+        id: 'runner',
+        loaderId: '1',
+        url: '',
+        securityOrigin: '',
+        mimeType: ''
+      },
+      childFrames: [
+        {
+          frame: {
+            id: 'reporter',
+            parentId: 'runner',
+            loaderId: '2',
+            url: '',
+            securityOrigin: '',
+            mimeType: ''
+          }
+        },
+        {
+          frame: {
+            id: 'aut',
+            parentId: 'runner',
+            loaderId: '3',
+            url: '',
+            securityOrigin: '',
+            mimeType: ''
+          },
+          childFrames: [
+            {
+              frame: {
+                id: 'iframe',
+                parentId: 'aut',
+                loaderId: '4',
+                url: '',
+                securityOrigin: '',
+                mimeType: ''
+              }
+            }
+          ]
+        }
+      ]
+    };
+
+    beforeEach(() => {
+      when(
+        clientMock.send('Page.getFrameTree', undefined, anything() as string)
+      ).thenResolve({ frameTree } as never);
+    });
+
+    it.each([
+      { frameId: 'runner', expected: [] },
+      { frameId: 'aut', expected: ['runner'] },
+      { frameId: 'iframe', expected: ['aut', 'runner'] },
+      { frameId: 'gone', expected: [] }
+    ])(
+      'should return $expected above the $frameId frame',
+      async ({ frameId, expected }) => {
+        // act
+        const result = await sut.getFrameAncestors('1', frameId);
+        // assert
+        expect(result).toEqual(expected);
+      }
+    );
+
+    it('should read the tree of the target that sent the request', async () => {
+      // arrange
+      when(clientMock.on('Network.requestWillBeSent', anyFunction())).thenCall(
+        (_, callback) => callback({ requestId: '1' }, 'session')
+      );
+      await sut.attachToTargets(listener);
+      // act
+      await sut.getFrameAncestors('1', 'aut');
+      // assert
+      verify(clientMock.send('Page.getFrameTree', undefined, 'session')).once();
+    });
+
+    it('should start from the parent of a target that is a frame of another one', async () => {
+      // arrange
+      when(
+        clientMock.send('Page.getFrameTree', undefined, anything() as string)
+      ).thenResolve({
+        frameTree: {
+          frame: { ...frameTree.frame, id: 'oopif', parentId: 'aut' }
+        }
+      } as never);
+      // act
+      const result = await sut.getFrameAncestors('1', 'oopif');
+      // assert
+      expect(result).toEqual(['aut']);
     });
   });
 });

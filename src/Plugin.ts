@@ -10,10 +10,16 @@ import type { NetworkObserverOptions } from './network/NetworkObserverOptions.ts
 import type { Observer } from './network/Observer.ts';
 import type { ObserverFactory } from './network/ObserverFactory.ts';
 import { HarBuilder } from './network/HarBuilder.ts';
+import { HarTests } from './network/HarTests.ts';
+import type {
+  TestFilter,
+  TestStateLookup,
+  TestTimeline
+} from './network/TestTimeline.ts';
 import { NetworkIdleMonitor } from './network/NetworkIdleMonitor.ts';
 import { NetworkRequest } from './network/NetworkRequest.ts';
-import { ErrorUtils } from './utils/ErrorUtils.ts';
 import type { Connection } from './cdp/Connection.ts';
+import type { TestStartedSource } from './network/TestStartedSource.ts';
 import type { ConnectionFactory } from './cdp/ConnectionFactory.ts';
 import type { NetworkOptions } from './cdp/NetworkOptions.ts';
 import {
@@ -26,14 +32,52 @@ import {
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 
+/**
+ * Where `cy.saveHar()` writes the HAR, and how long it waits for the pending requests first.
+ */
 export interface SaveOptions {
+  /**
+   * The name of the HAR file. Only the name is used, so a folder in it is dropped: set the folder with {@link outDir}.
+   * @defaultValue the name of the spec, with the `.har` extension
+   */
   fileName: string;
+  /**
+   * The folder the HAR is written to, created when it does not exist.
+   * @defaultValue `hars_folder` from `expose`, or the project root
+   */
   outDir: string;
+  /**
+   * Waits for the pending requests to finish, up to `maxWaitDuration`, before saving. Open WebSockets do not hold it up.
+   * @defaultValue true
+   */
   waitForIdle?: boolean;
+  /**
+   * How long, in milliseconds, no request must be pending for the network to count as idle.
+   * @defaultValue 100
+   */
   minIdleDuration?: number;
+  /**
+   * The longest time, in milliseconds, to wait for the network to be idle. When it runs out, the HAR is saved without the requests still pending.
+   * @defaultValue 5000
+   */
   maxWaitDuration?: number;
 }
 
+// what `install` saves for each spec, which a function can be part of, unlike the options `cy.task` sends as JSON
+export interface SpecSaveOptions extends SaveOptions {
+  /**
+   * Keeps only the entries sent by the tests it accepts, and writes no HAR when none is left.
+   */
+  keep?: TestFilter;
+  /**
+   * Lists each test in `_tests` with the state its try ended in.
+   */
+  stateOf?: TestStateLookup;
+}
+
+/**
+ * Limits the recording to the host of the app under test.
+ */
 export interface HostScopeOptions {
   /**
    * Adds the host of the Cypress `baseUrl`, with its port, to {@link NetworkObserverOptions.includeHosts},
@@ -44,6 +88,10 @@ export interface HostScopeOptions {
   includeBaseUrlHost?: boolean;
 }
 
+/**
+ * The options of `cy.recordHar()`: which requests are recorded, how the entries are changed before saving,
+ * and the buffer limits of Chrome.
+ */
 export type RecordOptions = NetworkObserverOptions &
   HarExporterOptions &
   NetworkOptions &
@@ -57,9 +105,12 @@ interface Addr {
 export class Plugin {
   private exporter?: HarExporter;
   private networkObservable?: Observer<NetworkRequest>;
+  private testStartedSource?: TestStartedSource;
   private addr?: Addr;
   private _connection?: Connection;
   private supported?: boolean;
+  // kept across recordings, as a spec can record again within a test that started before
+  private readonly tests = new HarTests();
 
   constructor(
     private readonly logger: Logger,
@@ -96,15 +147,13 @@ export class Plugin {
   public async recordHar(options: RecordOptions): Promise<void> {
     if (!this.addr) {
       throw new Error(
-        `Please call the 'ensureBrowserFlags' before attempting to start the recording.`
+        `The plugin's 'before:browser:launch' listener did not run, so the browser was started without a debugging port. Another 'before:browser:launch' listener may have replaced it: see https://github.com/cypress-io/cypress/issues/5240.`
       );
     }
 
     if (!this.supported) {
       return;
     }
-
-    this.warnAboutDeprecations(options);
 
     await this.disposeOfHar();
     await this.closeConnection();
@@ -122,7 +171,7 @@ export class Plugin {
     await this.listenNetworkEvents(options);
   }
 
-  public async saveHar(options: SaveOptions): Promise<void> {
+  public async saveHar(options: SpecSaveOptions): Promise<void> {
     if (!this.supported) {
       return;
     }
@@ -138,22 +187,18 @@ export class Plugin {
     try {
       await this.fileManager.createFolder(options.outDir);
 
-      if (options.waitForIdle) {
+      if (options.waitForIdle ?? true) {
         await this.waitForNetworkIdle(options);
       }
 
       await this.stopObserving();
 
-      const har: AsyncIterable<string> | undefined = await this.buildHar();
+      const har: AsyncIterable<string> | undefined =
+        await this.buildHar(options);
 
       if (har) {
         await this.fileManager.writeFile(filePath, har);
       }
-    } catch (e) {
-      const message = ErrorUtils.isError(e) ? e.message : e;
-      this.logger.err(
-        `An error occurred while attempting to save the HAR file. Error details: ${message}`
-      );
     } finally {
       await this.disposeOfHar();
     }
@@ -176,22 +221,8 @@ export class Plugin {
   private async stopObserving(): Promise<void> {
     await this.networkObservable?.unsubscribe();
     delete this.networkObservable;
-  }
-
-  private warnAboutDeprecations(options: RecordOptions): void {
-    if (options.minStatusCodeToInclude !== undefined) {
-      this.logger.deprecate(
-        'minStatusCodeToInclude',
-        'The `minStatusCodeToInclude` option is deprecated and will be removed in version 6. Use `excludeStatusCodes` instead.'
-      );
-    }
-
-    if (options.includeBlobs === undefined) {
-      this.logger.deprecate(
-        'includeBlobs',
-        'Version 6 stops recording blob requests by default. Pass `includeBlobs: true` to `cy.recordHar()` to keep them, or `includeBlobs: false` to opt in now.'
-      );
-    }
+    this.testStartedSource?.offTestStarted();
+    delete this.testStartedSource;
   }
 
   private parseElectronSwitches(browser: Cypress.Browser): string[] {
@@ -211,10 +242,27 @@ Please refer to the documentation:
     return process.env.ELECTRON_EXTRA_LAUNCH_ARGS.split(' ');
   }
 
-  private async buildHar(): Promise<AsyncIterable<string> | undefined> {
-    const entries = await this.exporter?.read();
+  private async buildHar({
+    keep,
+    stateOf
+  }: Pick<SpecSaveOptions, 'keep' | 'stateOf'>): Promise<
+    AsyncIterable<string> | undefined
+  > {
+    let timeline: TestTimeline = this.tests.timeline();
 
-    return entries ? new HarBuilder(entries).build() : undefined;
+    if (stateOf) {
+      timeline = timeline.withStates(stateOf);
+    }
+
+    if (keep) {
+      timeline = timeline.only(keep);
+    }
+
+    const har = await this.exporter?.read(timeline);
+
+    return har
+      ? new HarBuilder(har.entries, har.pages, har.tests).build()
+      : undefined;
   }
 
   private waitForNetworkIdle(
@@ -236,6 +284,9 @@ Please refer to the documentation:
 
   private async listenNetworkEvents(options: RecordOptions): Promise<void> {
     const network = this._connection?.discoverNetwork(options);
+
+    this.testStartedSource = network;
+    network?.onTestStarted((payload: string) => this.tests.start(payload));
 
     this.networkObservable = this.observerFactory.createNetworkObserver(
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion

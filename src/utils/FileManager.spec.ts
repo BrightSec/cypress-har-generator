@@ -27,7 +27,7 @@ describe('FileManager', () => {
     path = join(tmpdir(), randomBytes(16).toString('hex').substring(16));
   });
 
-  afterEach(() => sut.removeFile(path));
+  afterEach(() => actual.rm(path, { recursive: true, force: true }));
 
   describe('readFile', () => {
     it('should return the contents of a file', async () => {
@@ -39,12 +39,11 @@ describe('FileManager', () => {
       expect(result).toEqual(data);
     });
 
-    it('should return undefined if the file does not exist', async () => {
-      // act
-      const result = await sut.readFile(path);
-
-      // assert
-      expect(result).toBeUndefined();
+    it('should throw if the file does not exist', async () => {
+      // act & assert
+      await expect(sut.readFile(path)).rejects.toMatchObject({
+        code: 'ENOENT'
+      });
     });
   });
 
@@ -57,6 +56,31 @@ describe('FileManager', () => {
       expect(result).toEqual(data);
     });
 
+    it('should write the chunks of an async iterable in order', async () => {
+      // arrange
+      const chunks = ['{', '"a": 1', '}'];
+      async function* content(): AsyncGenerator<string> {
+        yield* chunks;
+      }
+      // act
+      await sut.writeFile(path, content());
+      // assert
+      const result = await sut.readFile(path);
+      expect(result).toEqual(chunks.join(''));
+    });
+
+    it('should reject when the async iterable throws', async () => {
+      // arrange
+      async function* content(): AsyncGenerator<string> {
+        yield '{';
+        throw new Error('read failed');
+      }
+      // act & assert
+      await expect(sut.writeFile(path, content())).rejects.toThrow(
+        'read failed'
+      );
+    });
+
     it('should rewrite data in a file if exists', async () => {
       // arrange
       const prevData = 'test';
@@ -66,24 +90,6 @@ describe('FileManager', () => {
       // assert
       const result = await sut.readFile(path);
       expect(result).toEqual(data);
-    });
-  });
-
-  describe('removeFile', () => {
-    it('should remove the file if it exists', async () => {
-      // arrange
-      await sut.writeFile(path, data);
-      // act
-      await sut.removeFile(path);
-      // assert
-      await expect(access(path, constants.F_OK)).rejects.toThrow();
-    });
-
-    it('should do nothing if the file does not exist', async () => {
-      // act
-      await sut.removeFile(path);
-      // assert
-      await expect(access(path, constants.F_OK)).rejects.toThrow();
     });
   });
 
@@ -126,6 +132,15 @@ describe('FileManager', () => {
       }
     });
 
+    it('should reject when the path is a file', async () => {
+      // arrange
+      await sut.writeFile(path, data);
+      // act
+      const result = sut.createFolder(path);
+      // assert
+      await expect(result).rejects.toMatchObject({ code: 'EEXIST' });
+    });
+
     it('should do nothing if the folder already exists', async () => {
       // arrange
       await sut.createFolder(path);
@@ -133,6 +148,15 @@ describe('FileManager', () => {
       await sut.createFolder(path);
       // assert
       await expect(access(path, constants.F_OK)).resolves.not.toThrow();
+    });
+
+    it('should throw if a file has the same path', async () => {
+      // arrange
+      await sut.writeFile(path, data);
+      // act & assert
+      await expect(sut.createFolder(path)).rejects.toMatchObject({
+        code: 'EEXIST'
+      });
     });
   });
 

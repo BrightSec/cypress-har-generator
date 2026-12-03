@@ -5,19 +5,19 @@ import type { Logger } from './utils/Logger.ts';
 import type { FileManager } from './utils/FileManager.ts';
 import type { Observer } from './network/Observer.ts';
 import type { ObserverFactory } from './network/ObserverFactory.ts';
-import type { HarExporter } from './network/HarExporter.ts';
+import type { HarExport, HarExporter } from './network/HarExporter.ts';
 import type { HarExporterFactory } from './network/HarExporterFactory.ts';
 import { NetworkRequest } from './network/NetworkRequest.ts';
 import type { Connection } from './cdp/Connection.ts';
+import type { Network } from './network/Network.ts';
+import type { TestStartedSource } from './network/TestStartedSource.ts';
 import type { ConnectionFactory } from './cdp/ConnectionFactory.ts';
 import {
   anyFunction,
-  anyString,
   anything,
   capture,
   deepEqual,
   instance,
-  match,
   mock,
   reset,
   spy,
@@ -70,11 +70,13 @@ const useFakeTimers = () => {
     });
 };
 
-const entriesOf = async function* (
-  ...entries: string[]
-): AsyncGenerator<string> {
-  yield* entries;
-};
+const entriesOf = (...entries: string[]): HarExport => ({
+  pages: [],
+  tests: [],
+  entries: (async function* () {
+    yield* entries.map(json => ({ json }));
+  })()
+});
 
 const entry = {
   startedDateTime: '2022-04-18T09:09:35.585Z',
@@ -124,6 +126,7 @@ describe('Plugin', () => {
   const harExporterFactoryMock = mock<HarExporterFactory>();
   const harExporterMock = mock<HarExporter>();
   const connectionMock = mock<Connection>();
+  const networkMock = mock<Network & TestStartedSource>();
   const processEnv = process.env;
 
   let plugin!: Plugin;
@@ -155,6 +158,7 @@ describe('Plugin', () => {
       | Logger
       | FileManager
       | Connection
+      | (Network & TestStartedSource)
       | ConnectionFactory
       | ObserverFactory
       | Observer<NetworkRequest>
@@ -165,6 +169,7 @@ describe('Plugin', () => {
       loggerMock,
       fileManagerMock,
       connectionMock,
+      networkMock,
       connectionFactoryMock,
       observerFactoryMock,
       networkObserverMock,
@@ -241,7 +246,8 @@ describe('Plugin', () => {
   describe('saveHar', () => {
     const options = {
       fileName: 'file.har',
-      outDir: tmpdir()
+      outDir: tmpdir(),
+      waitForIdle: false
     } as SaveOptions;
 
     it('should log an error message when the connection is corrupted', async () => {
@@ -291,13 +297,42 @@ describe('Plugin', () => {
         rootDir: '/'
       });
 
-      when(harExporterMock.read()).thenResolve(
+      when(harExporterMock.read(anything())).thenResolve(
         entriesOf(HarBuilder.formatEntry(entry as Entry))
       );
       // act
       await plugin.saveHar({
         ...options,
         waitForIdle: true
+      });
+      // assert
+      verify(networkObserverMock.empty).times(4);
+    });
+
+    it('should wait for completing all pending requests by default', async () => {
+      // arrange
+      when(connectionFactoryMock.create(anything())).thenReturn(
+        instance(connectionMock)
+      );
+      when(
+        observerFactoryMock.createNetworkObserver(anything(), anything())
+      ).thenReturn(instance(networkObserverMock));
+      when(networkObserverMock.empty).thenReturn(false, false, true);
+      when(harExporterFactoryMock.create(anything())).thenResolve(
+        resolvableInstance(harExporterMock)
+      );
+      plugin.ensureBrowserFlags(chrome, []);
+      await plugin.recordHar({
+        rootDir: '/'
+      });
+
+      when(harExporterMock.read(anything())).thenResolve(
+        entriesOf(HarBuilder.formatEntry(entry as Entry))
+      );
+      // act
+      await plugin.saveHar({
+        fileName: options.fileName,
+        outDir: options.outDir
       });
       // assert
       verify(networkObserverMock.empty).times(4);
@@ -319,7 +354,7 @@ describe('Plugin', () => {
         rootDir: '/'
       });
 
-      when(harExporterMock.read()).thenResolve(
+      when(harExporterMock.read(anything())).thenResolve(
         entriesOf(HarBuilder.formatEntry(entry as Entry))
       );
       // act
@@ -354,18 +389,18 @@ describe('Plugin', () => {
         rootDir: '/'
       });
 
-      when(harExporterMock.read()).thenResolve(
+      when(harExporterMock.read(anything())).thenResolve(
         entriesOf(HarBuilder.formatEntry(entry as Entry))
       );
       // act
       await plugin.saveHar(options);
       // assert
       verify(networkObserverMock.unsubscribe()).calledBefore(
-        harExporterMock.read()
+        harExporterMock.read(anything())
       );
     });
 
-    it('should log an error message when failing to build a HAR file', async () => {
+    it('should reject when failing to build a HAR file', async () => {
       // arrange
       when(connectionFactoryMock.create(anything())).thenReturn(
         instance(connectionMock)
@@ -381,17 +416,13 @@ describe('Plugin', () => {
         rootDir: '/'
       });
 
-      when(harExporterMock.read()).thenReject(
-        new Error('something went wrong')
-      );
+      const error = new Error('something went wrong');
+      when(harExporterMock.read(anything())).thenReject(error);
       // act
-      await plugin.saveHar(options);
+      const result = plugin.saveHar(options);
       // assert
-      verify(
-        loggerMock.err(
-          match(/^An error occurred while attempting to save the HAR file/)
-        )
-      ).once();
+      await expect(result).rejects.toThrow(error);
+      verify(connectionMock.close()).once();
     });
 
     it('should unsubscribe from the network events', async () => {
@@ -429,14 +460,14 @@ describe('Plugin', () => {
         rootDir: '/'
       });
 
-      when(harExporterMock.read()).thenResolve(
+      when(harExporterMock.read(anything())).thenResolve(
         entriesOf(HarBuilder.formatEntry(entry as Entry))
       );
       // act
       await plugin.saveHar(options);
       // assert
       verify(networkObserverMock.unsubscribe()).calledBefore(
-        harExporterMock.read()
+        harExporterMock.read(anything())
       );
     });
 
@@ -456,7 +487,7 @@ describe('Plugin', () => {
         rootDir: '/'
       });
 
-      when(harExporterMock.read()).thenResolve(
+      when(harExporterMock.read(anything())).thenResolve(
         entriesOf(HarBuilder.formatEntry(entry as Entry))
       );
       // act
@@ -512,40 +543,12 @@ describe('Plugin', () => {
       verify(networkObserverMock.subscribe(anyFunction())).once();
     });
 
-    it('should warn that minStatusCodeToInclude is deprecated', async () => {
-      // arrange
-      plugin.ensureBrowserFlags(chrome, []);
-      // act
-      await plugin.recordHar({
-        ...options,
-        includeBlobs: true,
-        minStatusCodeToInclude: 400
-      });
-      // assert
-      verify(
-        loggerMock.deprecate('minStatusCodeToInclude', anyString())
-      ).once();
-      verify(loggerMock.deprecate('includeBlobs', anyString())).never();
-    });
-
-    it('should warn that the includeBlobs default changes when it is not set', async () => {
-      // arrange
-      plugin.ensureBrowserFlags(chrome, []);
-      // act
-      await plugin.recordHar(options);
-      // assert
-      verify(loggerMock.deprecate('includeBlobs', anyString())).once();
-      verify(
-        loggerMock.deprecate('minStatusCodeToInclude', anyString())
-      ).never();
-    });
-
     it('should throw an error when the addr is not defined', async () => {
       // act
       const act = () => plugin.recordHar(options);
       // assert
       await expect(act).rejects.toThrow(
-        "Please call the 'ensureBrowserFlags' before attempting to start the recording."
+        "The plugin's 'before:browser:launch' listener did not run"
       );
     });
 
@@ -668,6 +671,23 @@ describe('Plugin', () => {
       await plugin.disposeOfHar();
       // assert
       verify(networkObserverMock.unsubscribe()).once();
+    });
+
+    it('should stop listening to the started tests', async () => {
+      // arrange
+      when(connectionMock.discoverNetwork(anything())).thenReturn(
+        instance(networkMock)
+      );
+      plugin.ensureBrowserFlags(chrome, []);
+      await plugin.recordHar({
+        rootDir: '/'
+      });
+      // act
+      await plugin.disposeOfHar();
+      // assert
+      verify(networkMock.onTestStarted(anyFunction())).calledBefore(
+        networkMock.offTestStarted()
+      );
     });
 
     it('should close the connection', async () => {

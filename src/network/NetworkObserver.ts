@@ -141,6 +141,20 @@ export class NetworkObserver implements Observer<NetworkRequest> {
     entry.setIssueTime(timestamp, wallTime);
     entry.resourceType = type ?? 'Other';
 
+    // queried as the request starts, while the frame is still in the tree
+    if (entry.isNavigation() && !entry.frameAncestors) {
+      entry.frameAncestors = this.network
+        .getFrameAncestors(requestId, entry.frameId)
+        .catch((e: unknown): Protocol.Page.FrameId[] => {
+          this.logger.debug(
+            `Failed to read the frames above ${entry.frameId}`,
+            e
+          );
+
+          return [];
+        });
+    }
+
     this.getExtraInfoBuilder(requestId).addRequest(entry);
 
     this.startRequest(entry);
@@ -509,6 +523,13 @@ export class NetworkObserver implements Observer<NetworkRequest> {
       networkRequest
         .waitForCompletion()
         .then(() => this.destination?.(networkRequest))
+        // nothing awaits the write of a request that finishes while recording
+        .catch((e: unknown): void =>
+          this.logger.err(
+            `The entry for ${networkRequest.url} is missing as it failed to be written.`,
+            e
+          )
+        )
         .finally(() => this._entries.delete(networkRequest.requestId))
     );
   }
@@ -566,7 +587,14 @@ export class NetworkObserver implements Observer<NetworkRequest> {
                 ? this.decodeRequestBody(postData, request.requestContentType)
                 : postData
           )
-          .catch(() => undefined);
+          .catch((e: unknown): undefined => {
+            this.logger.debug(
+              `Failed to read the request body of ${request.url}`,
+              e
+            );
+
+            return undefined;
+          });
   }
 
   // Chrome sends a body that is not valid UTF-8 (e.g. a binary Blob or a multipart file part) in base64,

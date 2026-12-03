@@ -1,7 +1,11 @@
-import { enableExperimentalLifecycle, install } from './index.ts';
+import { install } from './index.ts';
 import { Plugin } from './Plugin.ts';
 import { Logger } from './utils/Logger.ts';
+import { HarReader } from './replay/HarReader.ts';
+import { FileManager } from './utils/FileManager.ts';
+import { DEFAULT_EXCLUDE_PATHS } from './constants.ts';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { join, resolve } from 'node:path';
 
 const createEvents = () => {
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
@@ -12,13 +16,18 @@ const createEvents = () => {
 };
 
 describe('install', () => {
-  const config = { isTextTerminal: true } as Cypress.PluginConfigOptions;
+  const projectRoot = resolve('/project');
+  const config = {
+    projectRoot,
+    isTextTerminal: true,
+    specPattern: 'cypress/e2e/**/*.cy.ts'
+  } as Cypress.PluginConfigOptions;
 
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
-  it('should not record a HAR for each spec by default', () => {
+  it('should record a HAR for each spec by default', () => {
     // arrange
     const { handlers, on } = createEvents();
 
@@ -26,30 +35,30 @@ describe('install', () => {
     install(on, config);
 
     // assert
-    expect(handlers.has('before:spec')).toBe(false);
-    expect(handlers.has('after:spec')).toBe(false);
-  });
-
-  it('should record a HAR for each spec when the lifecycle is enabled', () => {
-    // arrange
-    const { handlers, on } = createEvents();
-
-    // act
-    install(on, config, { lifecycle: true });
-
-    // assert
     expect(handlers.has('before:spec')).toBe(true);
     expect(handlers.has('after:spec')).toBe(true);
   });
 
-  it('should throw when the lifecycle is enabled without the config', () => {
+  it('should not record a HAR for each spec when the lifecycle is disabled', () => {
+    // arrange
+    const { handlers, on } = createEvents();
+
+    // act
+    install(on, config, { lifecycle: false });
+
+    // assert
+    expect(handlers.has('before:spec')).toBe(false);
+    expect(handlers.has('after:spec')).toBe(false);
+  });
+
+  it('should throw without the config', () => {
     // arrange
     const { on } = createEvents();
 
     // act & assert
-    expect(() => install(on, undefined, { lifecycle: true })).toThrow(
-      TypeError
-    );
+    expect(() =>
+      install(on, undefined as unknown as Cypress.PluginConfigOptions)
+    ).toThrow(TypeError);
   });
 
   it('should record a HAR for each spec with the given recording options', async () => {
@@ -59,11 +68,9 @@ describe('install', () => {
       .mockResolvedValue(undefined);
     const { handlers, on } = createEvents();
     install(on, config, {
-      lifecycle: true,
       content: false,
       includeBlobs: false,
       excludePaths: [/^\/__cypress\//],
-      minStatusCodeToInclude: 400,
       maxTotalBufferSize: 1024,
       filter: 'filter.js',
       rootDir: '/project'
@@ -79,7 +86,6 @@ describe('install', () => {
       content: false,
       includeBlobs: false,
       excludePaths: [/^\/__cypress\//],
-      minStatusCodeToInclude: 400,
       maxTotalBufferSize: 1024,
       filter: 'filter.js',
       rootDir: '/project'
@@ -93,14 +99,19 @@ describe('install', () => {
       .mockResolvedValue(undefined);
     const { handlers, on } = createEvents();
     install(on, config, {
-      lifecycle: true,
       waitForIdle: true,
       minIdleDuration: 200,
       maxWaitDuration: 3000
     });
 
     // act
-    await handlers.get('after:spec')?.({ name: 'spec.cy.ts' }, {});
+    await handlers.get('after:spec')?.(
+      {
+        name: 'spec.cy.ts',
+        absolute: join(projectRoot, 'cypress/e2e/spec.cy.ts')
+      },
+      {}
+    );
 
     // assert
     expect(saveHar).toHaveBeenCalledWith({
@@ -108,8 +119,170 @@ describe('install', () => {
       minIdleDuration: 200,
       maxWaitDuration: 3000,
       fileName: 'spec.cy.har',
-      outDir: '.'
+      outDir: '.',
+      stateOf: expect.any(Function)
     });
+  });
+
+  it('should run the next specs when the HAR of a spec cannot be saved', async () => {
+    // arrange
+    jest
+      .spyOn(Plugin.prototype, 'saveHar')
+      .mockRejectedValue(new Error('EEXIST'));
+    const { handlers, on } = createEvents();
+    install(on, config);
+
+    // act
+    const result = handlers.get('after:spec')?.(
+      {
+        name: 'spec.cy.ts',
+        absolute: join(projectRoot, 'cypress/e2e/spec.cy.ts')
+      },
+      {}
+    );
+
+    // assert
+    await expect(result).resolves.toBeUndefined();
+  });
+
+  it('should fail the run when the HAR of a spec cannot be saved', async () => {
+    // arrange
+    const error = new Error('EEXIST');
+    jest.spyOn(Plugin.prototype, 'saveHar').mockRejectedValue(error);
+    const { handlers, on } = createEvents();
+    install(on, config);
+    await handlers.get('after:spec')?.(
+      {
+        name: 'spec.cy.ts',
+        absolute: join(projectRoot, 'cypress/e2e/spec.cy.ts')
+      },
+      {}
+    );
+
+    // act
+    const result = () => handlers.get('after:run')?.({});
+
+    // assert
+    expect(result).toThrow(error);
+  });
+
+  it('should list each test with the state Cypress reports for its try', async () => {
+    // arrange
+    const saveHar = jest
+      .spyOn(Plugin.prototype, 'saveHar')
+      .mockResolvedValue(undefined);
+    const { handlers, on } = createEvents();
+    install(on, config);
+
+    // act
+    await handlers.get('after:spec')?.(
+      {
+        name: 'spec.cy.ts',
+        absolute: join(projectRoot, 'cypress/e2e/spec.cy.ts')
+      },
+      {
+        tests: [
+          {
+            title: ['suite', 'flaky'],
+            state: 'passed',
+            attempts: [{ state: 'failed' }, { state: 'passed' }]
+          }
+        ]
+      }
+    );
+
+    // assert
+    const { stateOf, keep } = saveHar.mock.calls[0]?.[0] ?? {};
+    expect(
+      [1, 2].map(attempt =>
+        stateOf?.({ titlePath: ['suite', 'flaky'], attempt })
+      )
+    ).toEqual(['failed', 'passed']);
+    expect(keep).toBeUndefined();
+  });
+
+  it('should list no states when Cypress reports no results, as in cypress open', async () => {
+    // arrange
+    const saveHar = jest
+      .spyOn(Plugin.prototype, 'saveHar')
+      .mockResolvedValue(undefined);
+    const { handlers, on } = createEvents();
+    install(on, config);
+
+    // act
+    await handlers.get('after:spec')?.(
+      {
+        name: 'spec.cy.ts',
+        absolute: join(projectRoot, 'cypress/e2e/spec.cy.ts')
+      },
+      undefined
+    );
+
+    // assert
+    expect(saveHar.mock.calls[0]?.[0]).not.toHaveProperty('stateOf');
+  });
+
+  describe('failedTestsOnly', () => {
+    const spec = {
+      name: 'spec.cy.ts',
+      absolute: join(projectRoot, 'cypress/e2e/spec.cy.ts')
+    };
+
+    it('should keep only the entries of the failed tries when it is set', async () => {
+      // arrange
+      const saveHar = jest
+        .spyOn(Plugin.prototype, 'saveHar')
+        .mockResolvedValue(undefined);
+      const { handlers, on } = createEvents();
+      install(on, config, { failedTestsOnly: true });
+
+      // act
+      await handlers.get('after:spec')?.(spec, {
+        tests: [
+          {
+            title: ['suite', 'flaky'],
+            state: 'passed',
+            attempts: [{ state: 'failed' }, { state: 'passed' }]
+          }
+        ]
+      });
+
+      // assert
+      const keep = saveHar.mock.calls[0]?.[0].keep;
+      expect(
+        [1, 2].map(attempt =>
+          keep?.({ titlePath: ['suite', 'flaky'], attempt })
+        )
+      ).toEqual([true, false]);
+    });
+
+    it('should keep every entry when Cypress reports no results, as in cypress open', async () => {
+      // arrange
+      const saveHar = jest
+        .spyOn(Plugin.prototype, 'saveHar')
+        .mockResolvedValue(undefined);
+      const { handlers, on } = createEvents();
+      install(on, config, { failedTestsOnly: true });
+
+      // act
+      await handlers.get('after:spec')?.(spec, undefined);
+
+      // assert
+      expect(saveHar.mock.calls[0]?.[0]).not.toHaveProperty('keep');
+    });
+
+    it.each([{ input: null }, { input: 1 }, { input: 'true' }])(
+      'should throw a TypeError when it is $input',
+      ({ input }) => {
+        // arrange
+        const { on } = createEvents();
+
+        // act & assert
+        expect(() =>
+          install(on, config, { failedTestsOnly: input as unknown as boolean })
+        ).toThrow(TypeError);
+      }
+    );
   });
 
   it('should not pass the saving options to the recording', async () => {
@@ -118,7 +291,7 @@ describe('install', () => {
       .spyOn(Plugin.prototype, 'recordHar')
       .mockResolvedValue(undefined);
     const { handlers, on } = createEvents();
-    install(on, config, { lifecycle: true, waitForIdle: true });
+    install(on, config, { waitForIdle: true });
 
     // act
     await handlers.get('before:spec')?.({
@@ -128,7 +301,7 @@ describe('install', () => {
     // assert
     expect(recordHar).toHaveBeenCalledWith({
       content: true,
-      includeBlobs: true,
+      excludePaths: [...DEFAULT_EXCLUDE_PATHS],
       rootDir: '/project/cypress/e2e'
     });
   });
@@ -143,7 +316,6 @@ describe('install', () => {
       on,
       { ...config, baseUrl: 'http://localhost:8080' },
       {
-        lifecycle: true,
         includeHosts: ['api.example.com'],
         excludeHosts: ['analytics.example.com'],
         includeBaseUrlHost: true
@@ -158,7 +330,7 @@ describe('install', () => {
     // assert
     expect(recordHar).toHaveBeenCalledWith({
       content: true,
-      includeBlobs: true,
+      excludePaths: [...DEFAULT_EXCLUDE_PATHS],
       rootDir: '/project/cypress/e2e',
       includeHosts: ['api.example.com', 'localhost:8080'],
       excludeHosts: ['analytics.example.com']
@@ -170,12 +342,12 @@ describe('install', () => {
     const { on } = createEvents();
 
     // act & assert
-    expect(() =>
-      install(on, config, { lifecycle: true, includeBaseUrlHost: true })
-    ).toThrow(TypeError);
+    expect(() => install(on, config, { includeBaseUrlHost: true })).toThrow(
+      TypeError
+    );
   });
 
-  it('should warn when the recording options are given without the lifecycle', () => {
+  it('should warn when the recording options are given with the lifecycle disabled', () => {
     // arrange
     const warn = jest
       .spyOn(Logger.Instance, 'warn')
@@ -183,150 +355,128 @@ describe('install', () => {
     const { handlers, on } = createEvents();
 
     // act
-    install(on, config, { content: false });
+    install(on, config, { lifecycle: false, content: false });
 
     // assert
     expect(handlers.has('before:spec')).toBe(false);
     expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('{ lifecycle: true, ... }')
+      expect.stringContaining('`lifecycle: false`')
     );
   });
 
   it.each([
-    { env: { hars_folders: 'hars' } },
-    { expose: { HARS_FOLDERS: 'hars' } }
+    { source: { expose: { hars_folder: 'hars' } }, expected: 'hars' },
+    { source: { env: { hars_folder: 'hars' } }, expected: '.' },
+    { source: { expose: { HARS_FOLDER: 'hars' } }, expected: '.' }
   ])(
-    'should warn that hars_folders is deprecated when it is set in %j',
-    source => {
+    'should save the HAR of each spec to $expected when the config has $source',
+    async ({ source, expected }) => {
       // arrange
-      const deprecate = jest
-        .spyOn(Logger.Instance, 'deprecate')
-        .mockImplementation(() => undefined);
-      const { on } = createEvents();
-
-      // act
+      const saveHar = jest
+        .spyOn(Plugin.prototype, 'saveHar')
+        .mockResolvedValue(undefined);
+      const { handlers, on } = createEvents();
       install(on, { ...config, ...source } as Cypress.PluginConfigOptions);
 
-      // assert
-      expect(deprecate).toHaveBeenCalledWith(
-        'hars_folders',
-        expect.stringContaining('hars_folder')
-      );
-      deprecate.mockRestore();
-    }
-  );
-
-  it('should not warn about hars_folders when only hars_folder is set', () => {
-    // arrange
-    const deprecate = jest
-      .spyOn(Logger.Instance, 'deprecate')
-      .mockImplementation(() => undefined);
-    const { on } = createEvents();
-
-    // act
-    install(on, {
-      ...config,
-      env: { hars_folder: 'hars' }
-    } as unknown as Cypress.PluginConfigOptions);
-
-    // assert
-    expect(deprecate).not.toHaveBeenCalled();
-    deprecate.mockRestore();
-  });
-
-  it.each(['14.5.4', '15.9.0'])(
-    'should warn that Cypress %s is deprecated',
-    version => {
-      // arrange
-      const deprecate = jest
-        .spyOn(Logger.Instance, 'deprecate')
-        .mockImplementation(() => undefined);
-      const { on } = createEvents();
-
       // act
-      install(on, { ...config, version } as Cypress.PluginConfigOptions);
+      await handlers.get('after:spec')?.(
+        {
+          name: 'spec.cy.ts',
+          absolute: join(projectRoot, 'cypress/e2e/spec.cy.ts')
+        },
+        {}
+      );
 
       // assert
-      expect(deprecate).toHaveBeenCalledWith(
-        'cypress-version',
-        expect.stringContaining('15.10.0')
+      expect(saveHar).toHaveBeenCalledWith(
+        expect.objectContaining({ outDir: expected })
       );
-      deprecate.mockRestore();
+      saveHar.mockRestore();
     }
   );
 
   it.each([
-    { version: '15.10.0', env: { hars_folder: 'hars' } },
-    { version: '16.2.0', env: { HARS_FOLDER: 'hars' }, expose: {} }
+    {
+      specPattern: 'cypress/e2e/**/*.cy.ts',
+      spec: 'cypress/e2e/a/login.cy.ts',
+      expected: join('hars', 'a')
+    },
+    {
+      specPattern: './cypress/e2e/**/*.cy.{js,ts}',
+      spec: 'cypress/e2e/a/b/login.cy.ts',
+      expected: join('hars', 'a', 'b')
+    },
+    {
+      specPattern: ['src/**/*.cy.ts', 'cypress/**/*.cy.ts', 'cypress/e2e/**'],
+      spec: 'cypress/e2e/a/login.cy.ts',
+      expected: join('hars', 'a')
+    },
+    {
+      specPattern: '**/*.cy.ts',
+      spec: 'src/a/login.cy.ts',
+      expected: join('hars', 'src', 'a')
+    },
+    {
+      specPattern: 'cypress/e2e/a/login.cy.ts',
+      spec: 'cypress/e2e/a/login.cy.ts',
+      expected: 'hars'
+    },
+    {
+      specPattern: join(projectRoot, 'cypress/e2e/**/*.cy.ts'),
+      spec: 'cypress/e2e/a/login.cy.ts',
+      expected: join('hars', 'a')
+    },
+    {
+      specPattern: 'cypress/e\\*2e/**/*.cy.ts',
+      spec: 'cypress/e*2e/a/login.cy.ts',
+      expected: join('hars', 'a')
+    },
+    {
+      specPattern: ['!cypress/e2e/a/**', 'cypress/**/*.cy.ts'],
+      spec: 'cypress/e2e/a/login.cy.ts',
+      expected: join('hars', 'e2e', 'a')
+    },
+    {
+      specPattern: 'cypress/e2e/**/*.cy.ts',
+      spec: '../other/a/login.cy.ts',
+      expected: 'hars'
+    },
+    {
+      specPattern: '../shared/**/*.cy.ts',
+      spec: '../shared/a/login.cy.ts',
+      expected: join('hars', 'a')
+    },
+    {
+      specPattern: undefined,
+      spec: 'cypress/e2e/a/login.cy.ts',
+      expected: 'hars'
+    }
   ])(
-    'should warn that reading hars_folder from env is deprecated in %j',
-    source => {
+    'should save the HAR of $spec to $expected when the spec pattern is $specPattern',
+    async ({ specPattern, spec, expected }) => {
       // arrange
-      const deprecate = jest
-        .spyOn(Logger.Instance, 'deprecate')
-        .mockImplementation(() => undefined);
-      const { on } = createEvents();
+      const saveHar = jest
+        .spyOn(Plugin.prototype, 'saveHar')
+        .mockResolvedValue(undefined);
+      const { handlers, on } = createEvents();
+      install(on, {
+        ...config,
+        specPattern,
+        expose: { hars_folder: 'hars' }
+      } as Cypress.PluginConfigOptions);
 
       // act
-      install(on, { ...config, ...source } as Cypress.PluginConfigOptions);
+      await handlers.get('after:spec')?.(
+        { name: 'login.cy.ts', absolute: resolve(projectRoot, spec) },
+        {}
+      );
 
       // assert
-      expect(deprecate).toHaveBeenCalledWith(
-        'hars_folder-env',
-        expect.stringContaining('expose')
+      expect(saveHar).toHaveBeenCalledWith(
+        expect.objectContaining({ fileName: 'login.cy.har', outDir: expected })
       );
-      expect(deprecate).not.toHaveBeenCalledWith(
-        'cypress-version',
-        expect.anything()
-      );
-      deprecate.mockRestore();
     }
   );
-
-  it('should not warn when hars_folder is exposed on Cypress 15.10', () => {
-    // arrange
-    const deprecate = jest
-      .spyOn(Logger.Instance, 'deprecate')
-      .mockImplementation(() => undefined);
-    const { on } = createEvents();
-
-    // act
-    install(on, {
-      ...config,
-      version: '15.10.0',
-      expose: { hars_folder: 'hars' },
-      env: { hars_folder: 'other' }
-    } as unknown as Cypress.PluginConfigOptions);
-
-    // assert
-    expect(deprecate).not.toHaveBeenCalled();
-    deprecate.mockRestore();
-  });
-});
-
-describe('enableExperimentalLifecycle', () => {
-  afterEach(() => {
-    jest.restoreAllMocks();
-  });
-
-  it('should warn once that it is deprecated', () => {
-    // arrange
-    const warn = jest
-      .spyOn(Logger.Instance, 'warn')
-      .mockImplementation(() => undefined);
-    const { on } = createEvents();
-    const config = { isTextTerminal: true } as Cypress.PluginConfigOptions;
-
-    // act
-    enableExperimentalLifecycle(on, config);
-    enableExperimentalLifecycle(on, config);
-
-    // assert
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('install(on, config, { lifecycle: true })')
-    );
-  });
 
   it('should start recording in the folder of the spec before it runs', async () => {
     // arrange
@@ -334,8 +484,7 @@ describe('enableExperimentalLifecycle', () => {
       .spyOn(Plugin.prototype, 'recordHar')
       .mockResolvedValue(undefined);
     const { handlers, on } = createEvents();
-    const config = { isTextTerminal: true } as Cypress.PluginConfigOptions;
-    enableExperimentalLifecycle(on, config);
+    install(on, config);
 
     // act
     await handlers.get('before:spec')?.({
@@ -345,8 +494,181 @@ describe('enableExperimentalLifecycle', () => {
     // assert
     expect(recordHar).toHaveBeenCalledWith({
       content: true,
-      includeBlobs: true,
+      excludePaths: ['^\\/__(cypress[\\w-]*)?\\/'],
       rootDir: '/project/cypress/e2e'
+    });
+  });
+
+  it('should read the HAR to replay relative to the project root', async () => {
+    // arrange
+    const entries = [{ request: { url: 'https://example.com/' } }];
+    const read = jest
+      .spyOn(HarReader.prototype, 'read')
+      .mockResolvedValue(entries as never);
+    const { handlers, on } = createEvents();
+    install(on, config);
+    const tasks = handlers.get('task') as unknown as Record<
+      string,
+      (path: string) => Promise<unknown>
+    >;
+
+    // act
+    const result = await tasks.readHar('hars/example.har');
+
+    // assert
+    expect(read).toHaveBeenCalledWith(join(projectRoot, 'hars/example.har'));
+    expect(result).toBe(entries);
+  });
+
+  describe('replaySpecHar', () => {
+    const spec = {
+      name: 'login.cy.ts',
+      absolute: join(projectRoot, 'cypress/e2e/a/login.cy.ts')
+    };
+    const entries = [{ request: { url: 'https://example.com/' } }];
+
+    const setup = ({
+      exists,
+      expose = {},
+      ...rest
+    }: {
+      exists: boolean;
+      expose?: Record<string, string>;
+      lifecycle?: boolean;
+      isTextTerminal?: boolean;
+    }) => {
+      jest.spyOn(FileManager.prototype, 'pathExists').mockResolvedValue(exists);
+      const read = jest
+        .spyOn(HarReader.prototype, 'read')
+        .mockResolvedValue(entries as never);
+      const saveHar = jest
+        .spyOn(Plugin.prototype, 'saveHar')
+        .mockResolvedValue(undefined);
+      const disposeOfHar = jest
+        .spyOn(Plugin.prototype, 'disposeOfHar')
+        .mockResolvedValue(undefined);
+      const { handlers, on } = createEvents();
+      install(
+        on,
+        {
+          ...config,
+          isTextTerminal: rest.isTextTerminal ?? true,
+          expose: { hars_folder: 'hars', ...expose }
+        } as Cypress.PluginConfigOptions,
+        { lifecycle: rest.lifecycle ?? true }
+      );
+      const tasks = handlers.get('task') as unknown as Record<
+        string,
+        (x: unknown) => Promise<unknown>
+      >;
+      const afterSpec = () => handlers.get('after:spec')?.(spec, {});
+
+      return { tasks, read, saveHar, disposeOfHar, afterSpec };
+    };
+
+    it('should replay the HAR of the spec from its folder in hars_folder', async () => {
+      // arrange
+      const { tasks, read } = setup({ exists: true });
+
+      // act
+      const result = await tasks.replaySpecHar(spec);
+
+      // assert
+      expect(read).toHaveBeenCalledWith(
+        join(projectRoot, 'hars', 'a', 'login.cy.har')
+      );
+      expect(result).toBe(entries);
+    });
+
+    it('should not overwrite the replayed HAR of the spec', async () => {
+      // arrange
+      const { tasks, saveHar, disposeOfHar, afterSpec } = setup({
+        exists: true
+      });
+      await tasks.replaySpecHar(spec);
+
+      // act
+      await afterSpec();
+
+      // assert
+      expect(saveHar).not.toHaveBeenCalled();
+      expect(disposeOfHar).toHaveBeenCalled();
+    });
+
+    it('should let the spec record its missing HAR', async () => {
+      // arrange
+      const { tasks, read, saveHar, afterSpec } = setup({ exists: false });
+
+      // act
+      const result = await tasks.replaySpecHar(spec);
+      await afterSpec();
+
+      // assert
+      expect(result).toBeNull();
+      expect(read).not.toHaveBeenCalled();
+      expect(saveHar).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fileName: 'login.cy.har',
+          outDir: join('hars', 'a')
+        })
+      );
+    });
+
+    it('should record the HAR of the spec again when hars_update is all', async () => {
+      // arrange
+      const { tasks, read } = setup({
+        exists: true,
+        expose: { hars_update: 'all' }
+      });
+
+      // act
+      const result = await tasks.replaySpecHar(spec);
+
+      // assert
+      expect(result).toBeNull();
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('should fail without the HAR of the spec when hars_update is none', async () => {
+      // arrange
+      const { tasks } = setup({
+        exists: false,
+        expose: { hars_update: 'none' }
+      });
+
+      // act & assert
+      await expect(tasks.replaySpecHar(spec)).rejects.toThrow(
+        /no HAR to replay/
+      );
+    });
+
+    it.each([
+      { lifecycle: false, isTextTerminal: true },
+      { lifecycle: true, isTextTerminal: false }
+    ])(
+      'should fail without the HAR of the spec when the spec cannot record it (%p)',
+      async options => {
+        // arrange
+        const { tasks } = setup({ exists: false, ...options });
+
+        // act & assert
+        await expect(tasks.replaySpecHar(spec)).rejects.toThrow(
+          /no HAR to replay/
+        );
+      }
+    );
+
+    it('should throw on an unknown hars_update', () => {
+      // arrange
+      const { on } = createEvents();
+
+      // act & assert
+      expect(() =>
+        install(on, {
+          ...config,
+          expose: { hars_update: 'new' }
+        } as Cypress.PluginConfigOptions)
+      ).toThrow(TypeError);
     });
   });
 });

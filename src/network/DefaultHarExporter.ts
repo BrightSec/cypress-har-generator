@@ -1,10 +1,13 @@
 /// <reference types="node" preserve="true" />
 import { EntryBuilder } from './EntryBuilder.ts';
 import { HarBuilder } from './HarBuilder.ts';
+import { StableEntry } from './StableEntry.ts';
 import type { NetworkRequest } from './NetworkRequest.ts';
-import type { HarExporter } from './HarExporter.ts';
+import type { ExportedEntry, HarExport, HarExporter } from './HarExporter.ts';
+import { HarPages } from './HarPages.ts';
+import { TestTimeline } from './TestTimeline.ts';
+import { STABLE_STARTED_DATE_TIME } from '../constants.ts';
 import type { Logger } from '../utils/Logger.ts';
-import { ErrorUtils } from '../utils/ErrorUtils.ts';
 import type {
   DefaultHarExporterOptions,
   Filter,
@@ -14,6 +17,16 @@ import type { Entry } from 'har-format';
 import type { WriteStream } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { format } from 'node:util';
+
+interface Slot {
+  position: number;
+  length: number;
+  startedAt: number;
+  // the loader of the document that sent the request, unless the `transform` set the page itself
+  loaderId?: string;
+  // the `transform` set the test itself
+  hasTestref?: true;
+}
 
 export class DefaultHarExporter implements HarExporter {
   private get filter(): Filter | undefined {
@@ -27,13 +40,13 @@ export class DefaultHarExporter implements HarExporter {
   private readonly buffer: WriteStream;
   private readonly pendingWrites = new Set<Promise<void>>();
   // Where each entry is in the file, so the HAR is built by reading one entry at a time.
-  private readonly index: {
-    position: number;
-    length: number;
-    startedAt: number;
-  }[] = [];
+  private readonly index: Slot[] = [];
+  // where in `index` each request written so far is, when `dedupe` is set
+  private readonly slots = new Map<string, number>();
+  private readonly pages = new HarPages();
   private size = 0;
   private invalidTransformResultReported = false;
+  private writeError?: unknown;
 
   constructor(
     private readonly logger: Logger,
@@ -43,19 +56,47 @@ export class DefaultHarExporter implements HarExporter {
     this.buffer = file.createWriteStream({ encoding: 'utf-8' });
   }
 
-  public async read(): Promise<AsyncIterable<string> | undefined> {
+  public async read(
+    tests: TestTimeline = new TestTimeline()
+  ): Promise<HarExport | undefined> {
     await Promise.allSettled(this.pendingWrites);
 
-    if (!this.index.length) {
-      return undefined;
+    if (this.writeError) {
+      throw this.writeError;
     }
 
     // Entries are recorded as requests finish; HAR 1.2 orders them by start time.
     const entries = this.index
       .slice()
-      .sort((a, b) => a.startedAt - b.startedAt);
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .filter(({ startedAt }: Slot): boolean => tests.keeps(startedAt));
 
-    return this.readEntries(entries);
+    if (!entries.length) {
+      return undefined;
+    }
+
+    const stamp = this.options?.stable
+      ? { startedDateTime: STABLE_STARTED_DATE_TIME }
+      : {};
+    const selected: TestTimeline = tests.select(
+      entries.map(({ startedAt }: Slot): number => startedAt)
+    );
+
+    // every page holds an entry, the document that started it, unless entries were left out
+    const pages: HarPages =
+      entries.length < this.index.length
+        ? this.pages.select(
+            entries.flatMap(({ loaderId }: Slot): string[] =>
+              loaderId ? [loaderId] : []
+            )
+          )
+        : this.pages;
+
+    return {
+      pages: pages.toArray(stamp),
+      tests: selected.toArray(stamp),
+      entries: this.readEntries(entries, pages, selected)
+    };
   }
 
   public async write(networkRequest: NetworkRequest): Promise<void> {
@@ -65,6 +106,10 @@ export class DefaultHarExporter implements HarExporter {
 
     try {
       await pending;
+    } catch (e) {
+      this.writeError ??= e;
+
+      throw e;
     } finally {
       this.pendingWrites.delete(pending);
     }
@@ -75,17 +120,29 @@ export class DefaultHarExporter implements HarExporter {
   }
 
   private async *readEntries(
-    entries: { position: number; length: number }[]
-  ): AsyncGenerator<string> {
-    for (const { position, length } of entries) {
+    entries: Slot[],
+    pages: HarPages,
+    tests: TestTimeline
+  ): AsyncGenerator<ExportedEntry> {
+    for (const {
+      position,
+      length,
+      loaderId,
+      startedAt,
+      hasTestref
+    } of entries) {
       const { buffer, bytesRead } = await this.file.read(
         Buffer.alloc(length),
         0,
         length,
         position
       );
-
-      yield buffer.toString('utf-8', 0, bytesRead);
+      // the page is known only once every document is written, so it is added as the entry is read
+      yield {
+        json: buffer.toString('utf-8', 0, bytesRead),
+        pageref: loaderId ? pages.idOf(loaderId) : undefined,
+        testref: hasTestref ? undefined : tests.idAt(startedAt)
+      };
     }
   }
 
@@ -104,16 +161,12 @@ export class DefaultHarExporter implements HarExporter {
 
       return result;
     } catch (e) {
-      const stack = ErrorUtils.isError(e) ? e.stack : e;
-
       this.logger.debug(
         format(`The entry has been filtered out due to an error: %j`, entry)
       );
       this.logger.err(
-        `The entry is missing as a result of an error in the 'transform' function.
-
-The stack trace for this error is:
-${stack}`
+        `The entry for ${entry.request.url} is missing as the 'transform' function in '${this.options?.transformPath}' threw an error:`,
+        e
       );
 
       return undefined;
@@ -129,22 +182,103 @@ ${stack}`
 
     const result = await this.transformEntry(entry);
 
-    if (this.buffer.writable && result) {
-      const json = HarBuilder.formatEntry(result);
-      const length = Buffer.byteLength(json);
-      // the stream appends the chunks in the order they are written
-      const position = this.size;
-
-      this.size += length;
-      await new Promise<void>((resolve, reject) =>
-        this.buffer.write(json, e => (e ? reject(e) : resolve()))
-      );
-      this.index.push({
-        position,
-        length,
-        startedAt: Date.parse(result.startedDateTime)
-      });
+    if (!this.buffer.writable || !result) {
+      return;
     }
+
+    const startedAt = Date.parse(result.startedDateTime);
+    const key: string | undefined = this.dedupeKeyOf(result);
+    const kept: number | undefined = key ? this.slots.get(key) : undefined;
+
+    // requests finish in any order, so a request that started earlier can be written after its repeat
+    if (kept !== undefined && this.index[kept].startedAt <= startedAt) {
+      return;
+    }
+
+    // the slot is set before awaiting the write, so a repeat finishing meanwhile sees where this entry is
+    const { written, ...location } = this.append(result);
+    const slot: Slot = {
+      startedAt,
+      ...location,
+      ...('pageref' in result ? {} : { loaderId: networkRequest.loaderId }),
+      ...('_testref' in result ? { hasTestref: true as const } : {})
+    };
+
+    this.store(slot, kept, key);
+    await this.addDocument(networkRequest, startedAt);
+    await written;
+  }
+
+  private store(slot: Slot, kept?: number, key?: string): void {
+    if (kept !== undefined) {
+      this.index[kept] = slot;
+
+      return;
+    }
+
+    this.index.push(slot);
+
+    if (key) {
+      this.slots.set(key, this.index.length - 1);
+    }
+  }
+
+  private async addDocument(
+    { frameAncestors, frameId, loaderId, url }: NetworkRequest,
+    startedAt: number
+  ): Promise<void> {
+    const ancestors: string[] | undefined = await frameAncestors;
+
+    if (ancestors) {
+      this.pages.add({ ancestors, frameId, loaderId, startedAt, url });
+    }
+  }
+
+  private append(
+    entry: Entry
+  ): Pick<Slot, 'position' | 'length'> & { written: Promise<void> } {
+    // the real start time still orders the entries, as only the written entry leaves it out
+    const json = HarBuilder.formatEntry(
+      this.options?.stable ? new StableEntry(entry).toEntry() : entry
+    );
+    const length = Buffer.byteLength(json);
+    // the stream appends the chunks in the order they are written
+    const position = this.size;
+
+    this.size += length;
+
+    return {
+      position,
+      length,
+      written: new Promise<void>((resolve, reject) =>
+        this.buffer.write(json, e => (e ? reject(e) : resolve()))
+      )
+    };
+  }
+
+  private dedupeKeyOf({
+    request,
+    _webSocketMessages,
+    _eventSourceMessages
+  }: Entry): string | undefined {
+    const hasMessages: boolean = [
+      _webSocketMessages,
+      _eventSourceMessages
+    ].some(
+      (messages: unknown): boolean =>
+        Array.isArray(messages) && messages.length > 0
+    );
+
+    if (!this.options?.dedupe || hasMessages) {
+      return undefined;
+    }
+
+    return JSON.stringify([
+      request.method,
+      request.url,
+      request.postData?.mimeType,
+      request.postData?.text
+    ]);
   }
 
   private warnAboutInvalidTransformResult(result: unknown): void {
@@ -162,10 +296,9 @@ ${stack}`
     try {
       return typeof this.filter === 'function' && (await this.filter(entry));
     } catch (e) {
-      const message = ErrorUtils.isError(e) ? e.message : e;
-
-      this.logger.debug(
-        `The operation has encountered an error while processing the entry. ${message}`
+      this.logger.warn(
+        `The entry for ${entry.request.url} is kept as the 'filter' function threw an error:`,
+        e
       );
 
       return false;

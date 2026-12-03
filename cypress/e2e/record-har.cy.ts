@@ -186,6 +186,35 @@ describe('Record HAR', () => {
     })
   );
 
+  it('excludes the Cypress internal requests by default', () => {
+    cy.recordHar();
+
+    cy.visit('/');
+
+    cy.saveHar({ waitForIdle: true });
+
+    cy.findHar()
+      .its('log.entries')
+      .should('not.be.empty')
+      .and('not.contain.something.like', {
+        request: { url: /^https?:\/\/[^/]+\/__(cypress[\w-]*)?\// }
+      });
+  });
+
+  it('records the Cypress internal requests when the excluded paths are empty', () => {
+    cy.recordHar({ excludePaths: [] });
+
+    cy.visit('/');
+
+    cy.saveHar({ waitForIdle: true });
+
+    cy.findHar()
+      .its('log.entries')
+      .should('contain.something.like', {
+        request: { url: /^https?:\/\/[^/]+\/__(cypress[\w-]*)?\// }
+      });
+  });
+
   it('excludes a request by its path', () => {
     cy.recordHar({ excludePaths: [/^\/api\/products$/, '^\\/api\\/users$'] });
 
@@ -200,6 +229,75 @@ describe('Record HAR', () => {
           url: /^\/api\/products$/
         }
       });
+  });
+
+  it('saves the same HAR for the same requests with stable', () => {
+    const record = (fileName: string) => {
+      cy.recordHar({ stable: true });
+      // one after another, as requests sent at the same time can swap places between runs
+      for (const url of ['/api/products', '/api/users']) {
+        cy.window().then(win => win.fetch(url).then(res => res.text()));
+      }
+      cy.tmpdir().then(outDir => cy.saveHar({ outDir, fileName }));
+    };
+    const read = (fileName: string) =>
+      cy.tmpdir().then(outDir => cy.readFile(`${outDir}/${fileName}`, 'utf-8'));
+
+    record('stable-1.har');
+    record('stable-2.har');
+
+    read('stable-1.har').then((first: string) =>
+      read('stable-2.har').should((second: string) => {
+        const { entries } = JSON.parse(second).log;
+
+        expect(entries.map(({ time }: Entry) => time)).to.have.members(
+          entries.map(() => -1)
+        );
+        // the response headers carry the server clock, which `stable` keeps
+        const withoutDate = (har: string) =>
+          har.replace(/("name": "date",\s*"value": )"[^"]*"/gi, '$1""');
+
+        expect(withoutDate(second)).to.equal(withoutDate(first));
+      })
+    );
+  });
+
+  it('keeps one entry for each repeated request with dedupe', () => {
+    const post = (args: number[]) =>
+      cy.window().then(win =>
+        win.fetch('/api/math', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ op: 'sum', args })
+        })
+      );
+
+    cy.recordHar({ dedupe: true });
+
+    for (let i = 0; i < 3; i++) {
+      cy.window().then(win => win.fetch('/api/products'));
+    }
+    post([1, 2]);
+    post([3, 4]);
+    post([1, 2]);
+
+    cy.saveHar({ waitForIdle: true });
+
+    cy.findHar()
+      .its('log.entries')
+      .then((entries: Entry[]) =>
+        entries
+          .filter(({ request }) => /\/api\/(products|math)$/.test(request.url))
+          .map(
+            ({ request }) =>
+              `${request.method} ${new URL(request.url).pathname} ${request.postData?.text ?? ''}`
+          )
+      )
+      .should('deep.equal', [
+        'GET /api/products ',
+        'POST /api/math {"op":"sum","args":[1,2]}',
+        'POST /api/math {"op":"sum","args":[3,4]}'
+      ]);
   });
 
   it('excludes a request by the status code', () => {
@@ -264,22 +362,6 @@ describe('Record HAR', () => {
     expectOnlyLocalhost();
   });
 
-  it('includes only a request responding with the status code equal or greater than the threshold', () => {
-    cy.recordHar({ minStatusCodeToInclude: 400 });
-
-    cy.visit('/pages/unknown', { failOnStatusCode: false });
-
-    cy.saveHar({ waitForIdle: true });
-
-    cy.findHar()
-      .its('log.entries')
-      .should('all.contain.something.like', {
-        response: {
-          status: 500
-        }
-      });
-  });
-
   it('records a response body', () => {
     cy.recordHar();
 
@@ -297,7 +379,7 @@ describe('Record HAR', () => {
   });
 
   it('includes blobs loaded by the Service Worker', () => {
-    cy.recordHar();
+    cy.recordHar({ includeBlobs: true });
 
     cy.get('a[href$=service-worker]').click();
 
@@ -633,6 +715,30 @@ describe('Record HAR', () => {
         expect(urls).to.have.length(2);
         expect(urls[0]).to.match(/\/api\/delay\/500$/);
         expect(times).to.deep.equal([...times].sort((a, b) => a - b));
+      });
+  });
+
+  it('records why the content is missing in a custom content field', () => {
+    // a body over the buffer limit is not kept by Chrome, so reading it fails
+    cy.recordHar({ maxResourceBufferSize: 1, maxTotalBufferSize: 1 });
+
+    cy.get('a[href$=fetch]').click();
+    cy.get('ul > li', { timeout: 300 }).should('have.length.gte', 1);
+
+    cy.saveHar({ waitForIdle: true });
+
+    cy.findHar()
+      .its('log.entries')
+      .should((entries: Entry[]) => {
+        const content = entries.find(({ request }: Entry) =>
+          request.url.endsWith('/api/products')
+        )?.response.content;
+
+        expect(content)
+          .to.have.property('_error')
+          .that.is.a('string')
+          .and.have.length.greaterThan(0);
+        expect(content).not.to.have.property('error');
       });
   });
 

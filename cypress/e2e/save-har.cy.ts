@@ -1,14 +1,8 @@
-import { env, expose } from '../support/config-sources.ts';
 import { Entry } from 'har-format';
-
-const sources = [expose, env];
-const keys = ['hars_folder', 'HARS_FOLDER', 'hars_folders'];
 
 describe('Save HAR', () => {
   beforeEach(() => {
-    for (const source of sources.filter(x => x.supported)) {
-      keys.forEach(key => source.set(key, undefined));
-    }
+    Cypress.expose('hars_folder', undefined);
 
     cy.visit('/');
 
@@ -25,7 +19,7 @@ describe('Save HAR', () => {
   });
 
   it('does nothing when no recorded entries', () => {
-    cy.recordHar({ excludePaths: [/^\/__cypress\//] });
+    cy.recordHar();
     cy.saveHar();
     cy.get('@options')
       .its('fileName')
@@ -52,37 +46,27 @@ describe('Save HAR', () => {
       .then(fileName => cy.exists(fileName).should('be.true'));
   });
 
-  for (const source of sources) {
-    for (const key of keys) {
-      // a test for an API the running Cypress version lacks is skipped instead of being removed
-      (source.supported ? it : it.skip)(
-        `saves a HAR file to the folder specified by the ${key} ${source.name} variable`,
-        () => {
-          cy.recordHar();
-          cy.get('@options')
-            .its('outDir')
-            .then(value => source.set(key, value));
+  it('saves a HAR file to the folder specified by the hars_folder expose variable', () => {
+    cy.recordHar();
+    cy.get<string>('@options')
+      .its('outDir')
+      .then(value => Cypress.expose('hars_folder', value));
 
-          cy.visit('/');
-          cy.get('a[href$=fetch]').click();
-          cy.get('ul > li', { timeout: 300 }).should('have.length.gte', 1);
+    cy.visit('/');
+    cy.get('a[href$=fetch]').click();
+    cy.get('ul > li', { timeout: 300 }).should('have.length.gte', 1);
 
-          cy.saveHar();
-          cy.get('@options')
-            .its('fileName')
-            .then(fileName => {
-              const path = `${source.get(key)}/${fileName}`;
+    cy.saveHar();
+    cy.get('@options')
+      .its('fileName')
+      .then(fileName => {
+        const path = `${Cypress.expose('hars_folder')}/${fileName}`;
 
-              cy.exists(path).should('be.true');
-            });
-        }
-      );
-    }
-  }
+        cy.exists(path).should('be.true');
+      });
+  });
 
   it('saves a HAR file to the nested hars_folder that does not exist yet', () => {
-    const source = sources.find(x => x.supported);
-
     cy.recordHar();
 
     cy.visit('/');
@@ -92,7 +76,7 @@ describe('Save HAR', () => {
     cy.get<{ outDir: string; fileName: string }>('@options').then(options => {
       const root = `${options.outDir}/${options.fileName}.nested`;
 
-      cy.remove(root).then(() => source?.set('hars_folder', `${root}/a/b`));
+      cy.remove(root).then(() => Cypress.expose('hars_folder', `${root}/a/b`));
       cy.saveHar();
       cy.exists(`${root}/a/b/${options.fileName}`).should('be.true');
       cy.remove(root);
@@ -110,6 +94,23 @@ describe('Save HAR', () => {
       cy.saveHar({ outDir: options.outDir });
       const path = `${options.outDir}/${options.fileName}`;
       cy.exists(path).should('be.true');
+    });
+  });
+
+  it('fails when the output folder cannot be created', done => {
+    cy.on('fail', (error: Error) => {
+      expect(error.message).to.match(/cy\.task\('saveHar'\).+EEXIST/s);
+      done();
+    });
+    cy.recordHar();
+
+    cy.get('a[href$=fetch]').click();
+    cy.get('ul > li', { timeout: 300 }).should('have.length.gte', 1);
+
+    cy.get<{ outDir: string; fileName: string }>('@options').then(options => {
+      const outDir = `${options.outDir}/${options.fileName}`;
+      cy.writeFile(outDir, '');
+      cy.saveHar({ outDir });
     });
   });
 
@@ -159,7 +160,7 @@ describe('Save HAR', () => {
       `Received ${size} characters`
     );
 
-    cy.saveHar();
+    cy.saveHar({ waitForIdle: false });
 
     cy.findHar()
       .its('log.entries')
@@ -171,5 +172,24 @@ describe('Save HAR', () => {
         // so compare the length rather than the string
         expect(entry?.response.content.text?.length).to.equal(size);
       });
+  });
+
+  it('waits for a pending request by default', () => {
+    cy.recordHar();
+
+    cy.window().then(win => void win.fetch('/api/delay/1500'));
+
+    cy.saveHar();
+
+    cy.findHar()
+      .its('log.entries')
+      .should(
+        (entries: Entry[]) =>
+          expect(
+            entries.some(({ request }: Entry) =>
+              request.url.endsWith('/api/delay/1500')
+            )
+          ).to.be.true
+      );
   });
 });

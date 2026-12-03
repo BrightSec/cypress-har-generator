@@ -30,14 +30,24 @@ export class DefaultHarExporterFactory implements HarExporterFactory {
   private async createSettings({
     filter,
     transform,
-    rootDir
+    rootDir,
+    dedupe = false,
+    stable = false
   }: HarExporterOptions) {
+    for (const [name, value] of Object.entries({ dedupe, stable })) {
+      if (typeof value !== 'boolean') {
+        throw new TypeError(`The \`${name}\` option must be a boolean.`);
+      }
+    }
+
     const [preProcessor, postProcessor]: (Filter | Transformer | undefined)[] =
       await Promise.all(
         [filter, transform].map(path => this.loadCustomProcessor(path, rootDir))
       );
 
     return {
+      dedupe,
+      stable,
       filter: preProcessor,
       transform: postProcessor,
       transformPath: transform
