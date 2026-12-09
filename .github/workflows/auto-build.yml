@@ -64,10 +64,10 @@ jobs:
         if: ${{ matrix.cypress != 'default' }}
         run: npm i --no-save cypress@${{ matrix.cypress }}
 
-      # Cypress 14 fails to start the multi-targets spec on Chrome 158 ("* is not a valid URL")
+      # Cypress 15.10 fails to start the multi-targets spec on Chrome 158 ("* is not a valid URL")
       - name: Install Chrome 157
         id: chrome
-        if: ${{ matrix.cypress == '14' }}
+        if: ${{ matrix.cypress != 'default' }}
         uses: browser-actions/setup-chrome@v2
         with:
           chrome-version: 157
