@@ -32,6 +32,13 @@ export interface HarExporterOptions {
    * @defaultValue false
    */
   stable?: boolean;
+  /**
+   * Replaces credentials in each entry with `[REDACTED]`, including `Authorization`, `Cookie`, `Set-Cookie` and API-key headers,
+   * sensitive URL query parameters, form and JSON secret fields, and inline bearer or API tokens, while keeping hostnames intact for replay.
+   * It applies after `filter` and `transform`.
+   * @defaultValue false
+   */
+  redact?: boolean;
 }
 
 export interface HarExporterFactory {

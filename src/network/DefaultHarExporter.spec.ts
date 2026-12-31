@@ -94,6 +94,80 @@ describe('DefaultHarExporter', () => {
       return result;
     };
 
+    it('should scrub sensitive headers, cookies, query parameters and postData secrets when redact is true while keeping localhost replay URLs intact', async () => {
+      const sut = new DefaultHarExporter(instance(loggerMock), file, {
+        redact: true,
+        stable: true,
+        transform: (entry: Entry): Entry => ({
+          ...entry,
+          request: {
+            ...entry.request,
+            url: 'http://127.0.0.1:8080/api/login?api_key=super-secret-query-key&page=1',
+            queryString: [
+              { name: 'api_key', value: 'super-secret-query-key' },
+              { name: 'page', value: '1' }
+            ],
+            headers: [
+              {
+                name: 'Authorization',
+                value: 'Bearer live-jwt-secret-token-123456'
+              },
+              { name: 'Cookie', value: 'sid=live-cookie-secret; theme=dark' },
+              { name: 'Accept', value: 'application/json' }
+            ],
+            cookies: [{ name: 'sid', value: 'live-cookie-secret' }],
+            postData: {
+              mimeType: 'application/json',
+              text: JSON.stringify({
+                username: 'alice',
+                password: 'hunter2-secret-password'
+              })
+            }
+          },
+          response: {
+            ...entry.response,
+            headers: [
+              {
+                name: 'Set-Cookie',
+                value: 'sid=rotated-cookie-secret; HttpOnly'
+              }
+            ],
+            cookies: [{ name: 'sid', value: 'rotated-cookie-secret' }]
+          }
+        })
+      });
+
+      const req = new NetworkRequest(
+        '1',
+        'http://127.0.0.1:8080/api/login?api_key=super-secret-query-key&page=1',
+        'http://127.0.0.1:8080',
+        '1'
+      );
+      await sut.write(req);
+      const entries = await readAll(sut);
+      sut.end();
+
+      expect(entries).toHaveLength(1);
+      const [recorded]: Entry[] = entries ?? [];
+      expect(recorded.request.url).toContain(
+        'http://127.0.0.1:8080/api/login?'
+      );
+      expect(recorded.request.url).not.toContain('super-secret-query-key');
+      expect(recorded.request.url).toContain('page=1');
+      expect(recorded.request.headers).toEqual(
+        expect.arrayContaining([
+          { name: 'Authorization', value: 'Bearer [REDACTED]' },
+          { name: 'Accept', value: 'application/json' }
+        ])
+      );
+      expect(JSON.stringify(recorded)).not.toContain(
+        'live-jwt-secret-token-123456'
+      );
+      expect(JSON.stringify(recorded)).not.toContain('live-cookie-secret');
+      expect(JSON.stringify(recorded)).not.toContain('rotated-cookie-secret');
+      expect(JSON.stringify(recorded)).not.toContain('hunter2-secret-password');
+    });
+
     it('should return nothing when no entries are written', async () => {
       // arrange
       const sut = new DefaultHarExporter(instance(loggerMock), file);

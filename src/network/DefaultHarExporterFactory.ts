@@ -32,9 +32,10 @@ export class DefaultHarExporterFactory implements HarExporterFactory {
     transform,
     rootDir,
     dedupe = false,
+    redact = false,
     stable = false
   }: HarExporterOptions) {
-    for (const [name, value] of Object.entries({ dedupe, stable })) {
+    for (const [name, value] of Object.entries({ dedupe, redact, stable })) {
       if (typeof value !== 'boolean') {
         throw new TypeError(`The \`${name}\` option must be a boolean.`);
       }
@@ -47,6 +48,7 @@ export class DefaultHarExporterFactory implements HarExporterFactory {
 
     return {
       dedupe,
+      redact,
       stable,
       filter: preProcessor,
       transform: postProcessor,
