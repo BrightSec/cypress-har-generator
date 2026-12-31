@@ -166,5 +166,24 @@ describe('DefaultHarExporterFactory', () => {
         verify(fileManagerMock.createTmpFile()).never();
       }
     );
+
+    it('should forward the redact option when boolean and throw a TypeError otherwise', async () => {
+      when(fileManagerMock.createTmpFile()).thenResolve(
+        resolvableInstance(fileMock)
+      );
+
+      const exporter = await factory.create({
+        rootDir: '/root',
+        redact: true
+      });
+      expect(exporter).toHaveProperty('options.redact', true);
+
+      await expect(
+        factory.create({
+          rootDir: '/root',
+          redact: 'yes' as unknown as boolean
+        })
+      ).rejects.toThrow('The `redact` option must be a boolean.');
+    });
   });
 });

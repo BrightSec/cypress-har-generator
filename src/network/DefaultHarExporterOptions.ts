@@ -8,5 +8,6 @@ export interface DefaultHarExporterOptions {
   transform?: Transformer;
   transformPath?: string;
   dedupe?: boolean;
+  redact?: boolean;
   stable?: boolean;
 }

@@ -13,6 +13,7 @@ import type {
   Filter,
   Transformer
 } from './DefaultHarExporterOptions.ts';
+import { redactHar, type Har as RedactableHar } from 'har-kit';
 import type { Entry } from 'har-format';
 import type { WriteStream } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
@@ -234,12 +235,31 @@ export class DefaultHarExporter implements HarExporter {
     }
   }
 
+  private redactEntry(entry: Entry): Entry {
+    const wrapped: RedactableHar = {
+      log: {
+        version: '1.2',
+        creator: { name: 'cypress-har-generator', version: '1.0' },
+        entries: [entry as unknown as RedactableHar['log']['entries'][number]]
+      }
+    };
+    const sanitized = redactHar(wrapped, {
+      mode: 'static',
+      scrubOpsec: false
+    });
+
+    return sanitized.log.entries[0] as unknown as Entry;
+  }
+
   private append(
     entry: Entry
   ): Pick<Slot, 'position' | 'length'> & { written: Promise<void> } {
     // the real start time still orders the entries, as only the written entry leaves it out
+    const normalized = this.options?.stable
+      ? new StableEntry(entry).toEntry()
+      : entry;
     const json = HarBuilder.formatEntry(
-      this.options?.stable ? new StableEntry(entry).toEntry() : entry
+      this.options?.redact ? this.redactEntry(normalized) : normalized
     );
     const length = Buffer.byteLength(json);
     // the stream appends the chunks in the order they are written
